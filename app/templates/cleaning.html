@@ -1,0 +1,284 @@
+{% extends "base.html" %}
+{% block title %}Data cleaning · Fab Data Pipeline{% endblock %}
+{% block content %}
+<h1>2 · Data cleaning</h1>
+<p class="lead">Set the cleaning rules and click <b>Pre-clean</b> to apply them and compare the data before and
+after. Rules are learned on the training period only and applied unchanged to the test period. When you are
+happy, <b>Finalize cleaning &amp; save</b> writes the cleaned data to the <span class="mono">data/cleaned</span> folder.</p>
+
+<div class="card">
+  <div class="row">
+    <h2 style="margin: 0">Cleaning settings</h2>
+    <button id="run" class="compact">Pre-clean</button>
+    <button id="reset" class="secondary compact">Reset to defaults</button>
+    <span class="note" id="run-status"></span>
+  </div>
+  <form id="settings" class="settings" onsubmit="return false">
+    <label>Drop signals missing in more than
+      <span><input type="number" name="max_missing_pct" min="0" max="100" step="1"> % of training wafers</span></label>
+    <label>Drop near-constant signals: std ≤
+      <span><input type="text" name="min_std" size="8"></span></label>
+    <label class="check"><input type="checkbox" name="drop_duplicates"> Drop exact duplicate signals</label>
+    <label class="check"><input type="checkbox" name="clip"> Clip extreme values to the training quantiles
+      <span><input type="number" name="clip_lo" min="0" max="100" step="0.1"> % –
+            <input type="number" name="clip_hi" min="0" max="100" step="0.1"> %</span></label>
+    <label>Fill remaining missing values with
+      <span><select name="impute_strategy"><option value="median">median</option><option value="mean">mean</option></select>
+      <span class="note">(XGBoost keeps gaps; it handles them itself)</span></span></label>
+  </form>
+  <p class="note" id="scope"></p>
+</div>
+
+<div id="compare" hidden>
+  <h2 class="section">Before vs after cleaning</h2>
+  <div id="sel-warning" class="banner" hidden></div>
+  <div class="grid">
+    <div class="card">
+      <h2>Summary</h2>
+      <div id="cmp-table"></div>
+      <p class="note" id="cmp-note"></p>
+    </div>
+    <div class="card">
+      <h2>Most clipped signals</h2>
+      <div class="scroll" id="top-clipped"></div>
+      <p class="note">Click a row to add the signal to the plots below.</p>
+    </div>
+    <div class="card wide">
+      <div class="row">
+        <h2 style="margin: 0">Signals before vs after</h2>
+        <input type="text" id="sig-input" list="sig-list" placeholder="signal, e.g. f059" size="12">
+        <datalist id="sig-list"></datalist>
+        <button class="secondary compact" id="sig-add">Add</button>
+        <button class="secondary compact" id="sig-top">Add top 3 clipped</button>
+        <button class="secondary compact" id="sig-clear">Clear</button>
+        <label>View
+          <select id="sig-view">
+            <option value="both">distribution + over time</option>
+            <option value="hist">distribution</option>
+            <option value="trend">over time</option>
+          </select></label>
+        <button class="compact" id="sig-plot">Plot</button>
+      </div>
+      <div class="row" id="sig-chips"></div>
+      <div id="sig-figs"></div>
+    </div>
+    <div class="card"><div id="fig-waterfall"></div></div>
+    <div class="card">
+      <h2>Dropped signals</h2>
+      <div class="scroll" id="dropped"></div>
+    </div>
+    <div class="card wide"><div id="fig-missing-bar"></div></div>
+  </div>
+</div>
+
+<div class="card finish">
+  <div class="row" style="margin: 0">
+    <button id="finalize">Finalize cleaning &amp; save</button>
+    <span class="note" id="finalize-note"></span>
+  </div>
+  <p class="note" id="saved-file" style="margin: 8px 0 0"></p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const $ = (id) => document.getElementById(id);
+const form = $("settings");
+const MAX_SIGNALS = 4;
+let state = null;            // last GET /api/cleaning payload
+let sigs = [];               // signals chosen for the before/after plots
+
+function toForm(s) {
+  form.max_missing_pct.value = +(s.max_missing_frac * 100).toFixed(2);
+  form.min_std.value = s.min_std;
+  form.drop_duplicates.checked = s.drop_duplicates;
+  form.clip.checked = s.clip;
+  form.clip_lo.value = +(s.clip_quantiles[0] * 100).toFixed(3);
+  form.clip_hi.value = +(s.clip_quantiles[1] * 100).toFixed(3);
+  form.impute_strategy.value = s.impute_strategy;
+  syncForm();
+}
+function fromForm() {
+  return {
+    max_missing_frac: parseFloat(form.max_missing_pct.value) / 100,
+    min_std: parseFloat(form.min_std.value),
+    drop_duplicates: form.drop_duplicates.checked,
+    clip: form.clip.checked,
+    clip_quantiles: [parseFloat(form.clip_lo.value) / 100, parseFloat(form.clip_hi.value) / 100],
+    impute_strategy: form.impute_strategy.value,
+  };
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function syncForm() {
+  form.clip_lo.disabled = form.clip_hi.disabled = !form.clip.checked;
+  if (!state) return;
+  const run = state.run;
+  const st = $("run-status"), fin = $("finalize"), fn = $("finalize-note");
+  const matches = run && same(fromForm(), run.settings) && !run.selection_changed;
+  if (!run) {
+    st.innerHTML = '<span class="bad">Not pre-cleaned yet</span>: training is blocked until you pre-clean.';
+  } else if (same(fromForm(), run.settings)) {
+    st.textContent = `In use: pre-clean #${run.id} (${run.at}). Training and EDA use these settings.`;
+  } else {
+    st.innerHTML = `<span class="bad">Settings changed, not applied.</span> ` +
+      `Training still uses pre-clean #${run.id}. Click Pre-clean to apply and compare.`;
+  }
+  fin.disabled = !matches;
+  fn.textContent = matches
+    ? `Applies pre-clean #${run.id} to all ${int(run.summary.n_wafers)} wafers and saves a CSV with the ` +
+      `${int(run.summary.n_out)} kept signals (gaps filled, extremes clipped, not scaled) to data/cleaned/.`
+    : (run ? "Click Pre-clean with the current settings first." : "Pre-clean first.");
+}
+function showSaved() {
+  const f = state.saved_file;
+  $("saved-file").innerHTML = f
+    ? `Last saved: <span class="mono">${f.path}</span> · ${f.created_at} · ${int(f.n_wafers)} wafers × ` +
+      `${int(f.n_signals)} signals · from pre-clean #${f.cleaning_id} · sha256 ${f.file_hash.slice(0, 12)}`
+    : "";
+}
+
+async function loadState() {
+  state = await api("/api/cleaning");
+  toForm(state.settings);
+  showSaved();
+  $("scope").textContent = `Works on the ${int(state.n_selected)} of ${int(state.n_available)} signals ` +
+    `in the feature selection (Ingest page).`;
+}
+
+async function showCompare() {
+  const run = state.run;
+  const s = run.summary;
+  $("compare").hidden = false;
+  const w = $("sel-warning");
+  w.hidden = !run.selection_changed;
+  w.textContent = "The feature selection changed since this pre-clean. Click Pre-clean again to refresh.";
+  const b = s.before, a = s.after;
+  const row = (label, x, y, note = "") => ({ label, before: int(x), after: int(y),
+    change: (y - x === 0 ? "–" : (y - x > 0 ? "+" : "") + int(y - x)) + (note ? ` (${note})` : "") });
+  table($("cmp-table"), [
+    row("Signals", b.signals, a.signals, `${int(s.n_in - s.n_out)} dropped`),
+    row("Missing values", b.missing_values, a.missing_values, `${int(s.imputed)} filled`),
+    row("Signals with gaps", b.signals_with_gaps, a.signals_with_gaps),
+    row("Constant signals", b.constant, a.constant),
+    row("Outlier values (3·IQR)", b.outlier_values, a.outlier_values, `${int(s.clipped)} clipped`),
+    row("Signals with outliers", b.signals_with_outliers, a.signals_with_outliers),
+  ], [
+    { key: "label", label: "" }, { key: "before", label: "Before", cls: "num" },
+    { key: "after", label: "After", cls: "num" }, { key: "change", label: "Change" },
+  ]);
+  $("cmp-note").textContent = `Rules learned on the first ${int(s.n_train)} wafers (training period), ` +
+    `applied to all ${int(s.n_wafers)}. "After" is what the models receive, before scaling.`;
+  const top = s.top_clipped || [];
+  const tc = $("top-clipped");
+  if (top.length) {
+    table(tc, top, [
+      { key: "feature", label: "Signal", cls: "mono" },
+      { key: "clipped", label: "Values clipped", cls: "num", fmt: (v) => int(v) },
+      { key: "filled", label: "Values filled", cls: "num", fmt: (v) => int(v) },
+    ]);
+    tc.querySelectorAll("tr[data-i]").forEach((tr) => {
+      tr.classList.add("click");
+      tr.onclick = () => { addSig(top[tr.dataset.i].feature); plotSigs().catch(showError); };
+    });
+  } else {
+    tc.innerHTML = '<p class="note">No values were clipped (clipping is off or nothing exceeded the limits).</p>';
+  }
+  table($("dropped"), s.dropped_list, [
+    { key: "feature", label: "Signal", cls: "mono" },
+    { key: "rule", label: "Rule", fmt: (v) => state.labels[v] },
+  ]);
+  const f = await api("/api/cleaning/compare");
+  plot("fig-waterfall", f.figures.waterfall);
+  plot("fig-missing-bar", f.figures.missing_bar);
+  const dropped = new Set(s.dropped_list.map((d) => d.feature));
+  const selected = (await api("/api/features/selection")).selected;
+  $("sig-list").innerHTML = selected.map((x) =>
+    `<option value="${x}">${dropped.has(x) ? "dropped" : ""}</option>`).join("");
+  sigs = sigs.filter((x) => selected.includes(x));
+  if (!sigs.length && f.default_signal) sigs = [f.default_signal];
+  await plotSigs();
+}
+
+// ---------- signals before vs after ----------
+function renderChips() {
+  $("sig-chips").innerHTML = sigs.length
+    ? sigs.map((f) => `<span class="chip">${f}<button class="chip-x" data-f="${f}" aria-label="remove ${f}">×</button></span>`).join("") +
+      `<span class="note">${sigs.length} of ${MAX_SIGNALS} max</span>`
+    : '<span class="note">No signals chosen: type one, use “Add top 3 clipped”, or click a row in Most clipped signals.</span>';
+  $("sig-plot").disabled = !sigs.length;
+}
+function addSig(f) {
+  f = (f || "").trim();
+  if (!f) return;
+  if (!state.run || ![...$("sig-list").options].some((o) => o.value === f))
+    return showError(new Error(`${f} is not one of the selected signals`));
+  if (!sigs.includes(f)) {
+    if (sigs.length >= MAX_SIGNALS) sigs.shift();       // keep the newest MAX_SIGNALS
+    sigs.push(f);
+  }
+  $("sig-input").value = "";
+  renderChips();
+}
+async function plotSigs() {
+  renderChips();
+  const box = $("sig-figs");
+  box.querySelectorAll(".js-plotly-plot").forEach((el) => Plotly.purge(el));
+  box.innerHTML = "";
+  const view = $("sig-view").value;
+  const rs = await Promise.all(sigs.map((f) => api("/api/cleaning/signal?feature=" + encodeURIComponent(f))));
+  rs.forEach((r, i) => {
+    const row = document.createElement("div");
+    row.className = view === "both" ? "grid sig-row" : "sig-row";
+    box.appendChild(row);
+    for (const kind of view === "both" ? ["hist", "trend"] : [view]) {
+      const el = document.createElement("div");
+      el.id = `sig-${i}-${kind}`;
+      row.appendChild(el);
+      plot(el.id, r[kind]);
+    }
+  });
+}
+$("sig-add").onclick = () => { addSig($("sig-input").value); plotSigs().catch(showError); };
+$("sig-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { addSig($("sig-input").value); plotSigs().catch(showError); }
+});
+$("sig-top").onclick = () => {
+  (state.run.summary.top_clipped || []).slice(0, 3).forEach((t) => addSig(t.feature));
+  plotSigs().catch(showError);
+};
+$("sig-clear").onclick = () => { sigs = []; plotSigs().catch(showError); };
+$("sig-chips").addEventListener("click", (e) => {
+  const f = e.target.dataset.f;
+  if (!f) return;
+  sigs = sigs.filter((x) => x !== f);
+  plotSigs().catch(showError);
+});
+$("sig-view").onchange = () => plotSigs().catch(showError);
+$("sig-plot").onclick = () => plotSigs().catch(showError);
+
+// ---------- buttons ----------
+form.addEventListener("input", syncForm);
+$("reset").onclick = () => toForm(state.defaults);
+$("run").onclick = async (e) => {
+  busy(e.target, true, "Pre-cleaning…");
+  try {
+    await post("/api/cleaning/run", { settings: fromForm() });
+    $("error").hidden = true;
+    await loadState();
+    await showCompare();
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); }
+};
+$("finalize").onclick = async (e) => {
+  busy(e.target, true, "Cleaning & saving…");
+  try {
+    const r = await post("/api/cleaning/finalize", { settings: fromForm() });
+    state.saved_file = r.saved_file;
+    showSaved();
+    $("error").hidden = true;
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); syncForm(); }
+};
+renderChips();
+loadState().catch(showError);
+</script>
+{% endblock %}

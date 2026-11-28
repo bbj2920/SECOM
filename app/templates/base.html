@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Fab Data Pipeline{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script src="/vendor/plotly.js"></script>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">FAB <span>DATA PIPELINE</span></div>
+    <nav>
+      <a href="/" class="{{ 'active' if active == 'overview' }}">Ingest</a>
+      <a href="/cleaning" class="{{ 'active' if active == 'cleaning' }}">Data cleaning</a>
+      <a href="/eda" class="{{ 'active' if active == 'eda' }}">EDA &amp; SPC</a>
+      <a href="/models" class="{{ 'active' if active == 'models' }}">Models</a>
+    </nav>
+    <span id="status" class="pill">…</span>
+  </header>
+  <main>
+    <div id="error" class="banner" hidden></div>
+    {% block content %}{% endblock %}
+  </main>
+  <script>loadStatus();</script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

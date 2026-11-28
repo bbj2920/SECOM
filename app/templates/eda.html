@@ -1,0 +1,249 @@
+{% extends "base.html" %}
+{% block title %}EDA &amp; SPC · Fab Data Pipeline{% endblock %}
+{% block content %}
+<h1>3 · Statistics, EDA &amp; process control</h1>
+<p class="lead">Which signals separate failing from passing wafers, and would SPC have flagged them?
+Statistics use the training period; control limits come from it and are applied to the test period.</p>
+
+<div class="card">
+  <div class="row">
+    <h2 style="margin:0">Data source</h2>
+    <button id="run-eda" class="compact" disabled>Run EDA</button>
+    <span class="note" id="src-note"></span>
+  </div>
+  <div class="scroll" id="sources"></div>
+  <p class="note">Cleaned files are saved with <b>Finalize cleaning &amp; save</b> on the
+    <a href="/cleaning">Data cleaning</a> page. On a cleaned file nothing is cleaned again (no extra clipping);
+    PCA and the PCA monitor still standardise the signals.</p>
+</div>
+
+<div id="eda-body" hidden>
+<div class="grid">
+  <div class="card"><div id="fig-volcano"></div></div>
+  <div class="card">
+    <h2>Top signals (click to inspect)</h2>
+    <p class="note" id="rank-note"></p>
+    <div class="scroll" id="ranking"></div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <h2 style="margin:0">Signal drill-down</h2>
+    <select id="feature" title="All signals in the file, most significant first"></select>
+    <span class="note" id="spc-note"></span>
+  </div>
+  <div class="grid">
+    <div><div id="fig-dist"></div></div>
+    <div><div id="fig-spc"></div></div>
+  </div>
+</div>
+
+<div class="card"><div id="fig-corr"></div></div>
+
+<div class="card">
+  <div id="fig-pca"></div>
+  <ul class="notes" id="pca-notes"></ul>
+</div>
+
+<div class="card">
+  <h2>Multivariate SPC (PCA monitor)</h2>
+  <p class="note" id="mspc-note"></p>
+  <div id="fig-mspc"></div>
+  <div class="grid">
+    <div>
+      <h2>Largest Q alarms in the test period (click for contributions)</h2>
+      <div id="alarms"></div>
+    </div>
+    <div><div id="fig-contrib"></div></div>
+  </div>
+</div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+// ---------- data source: saved data or a cleaned file (?src=cleaned:<id>) ----------
+let SRC = new URLSearchParams(location.search).get("src") || "";
+let sourceRows = [];
+const withSrc = (path) => path + (path.includes("?") ? "&" : "?") + "src=" + encodeURIComponent(SRC);
+
+function settingsText(s) {
+  if (!s) return "–";
+  const parts = [`drop if missing > ${+(s.max_missing_frac * 100).toFixed(1)}%`, `std ≤ ${s.min_std}`];
+  if (s.drop_duplicates) parts.push("no duplicates");
+  parts.push(s.clip ? `clip ${+(s.clip_quantiles[0] * 100).toFixed(2)}–${+(s.clip_quantiles[1] * 100).toFixed(2)}%`
+                    : "no clipping");
+  parts.push(`fill ${s.impute_strategy}`);
+  return parts.join(" · ");
+}
+
+async function loadSources() {
+  // Only saved cleaned files are analysed here; returns false when there is none to analyse.
+  const files = await api("/api/cleaned-files");
+  const rows = files.map((f) => ({
+    value: `cleaned:${f.file_id}`, name: f.name,
+    cleaned: f.created_at.replace("T", " ").replace("+00:00", " UTC"),
+    n_wafers: f.n_wafers, n_signals: f.n_signals, n_fail: f.n_fail,
+    range: f.start ? `${f.start} → ${f.end}` : "–",
+    settings: `pre-clean #${f.cleaning_id}: ${settingsText(f.settings)}`,
+    ok: f.exists && !f.problem,
+    note: !f.exists ? "missing on disk" : f.problem ? f.problem
+      : `from ${f.source || "?"}${f.current_data ? "" : " (older data)"} · ${int(f.size_kb)} KB · sha ${f.file_hash}`,
+  }));
+  if (!SRC) SRC = (rows.find((r) => r.ok) || {}).value || "";   // default: newest usable file
+  sourceRows = rows;
+  if (!rows.length) {
+    document.getElementById("sources").innerHTML = "";
+    document.getElementById("src-note").innerHTML = '<span class="bad">No cleaned files yet.</span> ' +
+      'Save one with <b>Finalize cleaning &amp; save</b> on the <a href="/cleaning">Data cleaning</a> page.';
+    document.getElementById("eda-body").hidden = true;
+    document.getElementById("run-eda").disabled = true;
+    return;
+  }
+  table(document.getElementById("sources"), rows, [
+    { key: "value", label: "", fmt: (v, r) =>
+        `<input type="radio" name="src" value="${v}" ${v === SRC ? "checked" : ""} ${r.ok ? "" : "disabled"}>` },
+    { key: "name", label: "Cleaned file", fmt: (v) => `<span class="mono">${v}</span>` },
+    { key: "cleaned", label: "Cleaned at" },
+    { key: "n_wafers", label: "Rows", cls: "num", fmt: (v) => int(v) },
+    { key: "n_signals", label: "Signals", cls: "num", fmt: (v) => int(v) },
+    { key: "n_fail", label: "Fails", cls: "num", fmt: (v) => (v === undefined ? "–" : int(v)) },
+    { key: "range", label: "Dates" },
+    { key: "settings", label: "Cleaning settings", fmt: (v) => `<span class="note">${v}</span>` },
+    { key: "note", label: "", fmt: (v, r) => `<span class="${r.ok ? "note" : "bad"}">${v}</span>` },
+  ]);
+  document.querySelectorAll('#sources input[name="src"]').forEach((el) => {
+    el.onchange = () => selectSource(el.value);
+  });
+  selectSource(SRC);
+}
+
+// Choosing a file only selects it; nothing is computed until Run EDA.
+function selectSource(value) {
+  SRC = value;
+  const u = new URL(location.href);
+  u.searchParams.set("src", SRC);
+  history.replaceState(null, "", u);
+  const current = sourceRows.find((r) => r.value === SRC && r.ok);
+  const body = document.getElementById("eda-body");
+  body.querySelectorAll(".js-plotly-plot").forEach((el) => Plotly.purge(el));
+  body.hidden = true;
+  document.getElementById("run-eda").disabled = !current;
+  document.getElementById("src-note").innerHTML = current
+    ? `Selected <b class="mono">${current.name}</b>. Click <b>Run EDA</b> to analyse it.`
+    : '<span class="bad">The selected cleaned file is not available. Choose another one.</span>';
+}
+
+async function runEda(btn) {
+  const current = sourceRows.find((r) => r.value === SRC && r.ok);
+  if (!current) return;
+  busy(btn, true, "Running EDA…");
+  try {
+    document.getElementById("eda-body").hidden = false;   // visible first so plots size correctly
+    await load();
+    document.getElementById("src-note").innerHTML =
+      `Showing EDA of <b class="mono">${current.name}</b> (run ${new Date().toLocaleTimeString()}).`;
+  } catch (err) {
+    document.getElementById("eda-body").hidden = true;
+    showError(err);
+  } finally { busy(btn, false); }
+}
+
+function pcaNotes(n) {
+  const c = n.components;
+  const p1 = (x) => pct(x, 1);
+  const list = (key, f) => c.map((x) => `PC${x.pc} ${f(x[key])}`).join(", ");
+  const rho = (v) => (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(2);
+  const timeStrong = c.filter((x) => Math.abs(x.time_rho) >= 0.3);
+  const failMax = Math.max(...c.map((x) => x.fail_auc));
+  const items = [
+    `<b>PC1 and PC2 cover only ${p1(n.pc12)} of the variation</b> (PC1 ${p1(c[0].explained)}, ` +
+      `PC2 ${p1(c[1].explained)}). Reaching 50% takes ${n.n_for_50} components and 70% takes ` +
+      `${n.n_for_70}; the first 10 cover ${p1(n.top10)}. The variation is spread over many independent ` +
+      `signals, so this 2-D view shows only a small slice of the data.`,
+    timeStrong.length
+      ? `<b>The main variation follows time.</b> Spearman ρ with test date: ${list("time_rho", rho)}. ` +
+        `The process shifts from July to October, in line with the falling fail rate. This is why the models ` +
+        `are validated on a time-ordered split, and why random cross-validation looks optimistic.`
+      : `No leading component follows test time strongly (ρ: ${list("time_rho", rho)}).`,
+    `<b>Pass vs fail separation is ${failMax >= 0.65 ? "moderate" : "weak"}:</b> AUC ${list("fail_auc", (v) => v.toFixed(2))} ` +
+      `(0.5 = chance). PCA never sees the label, so its largest variations need not be the ones linked to ` +
+      `failure; the signal ranking above and the models are the tools for that.`,
+    `PCA fitted on the ${int(n.n_train)} training-period wafers (oldest 70%) using all ${int(n.n_signals)} ` +
+      `signals, each standardised; every wafer is then projected. The PCA monitor below uses the same idea, ` +
+      `keeping enough components for 70% of the variation of passing training wafers.`,
+  ];
+  document.getElementById("pca-notes").innerHTML = items.map((t) => `<li>${t}</li>`).join("");
+}
+
+async function showFeature(f) {
+  document.getElementById("feature").value = f;
+  const [dist, spc] = await Promise.all([
+    api(withSrc(`/api/eda/distribution?feature=${f}`)), api(withSrc(`/api/spc?feature=${f}`)),
+  ]);
+  plot("fig-dist", dist);
+  plot("fig-spc", spc.figure);
+  const v = spc.violations_test;
+  document.getElementById("spc-note").textContent =
+    `Test-period violations: rule 1 (3σ) ${v.rule_1} · rule 2 ${v.rule_2} · rule 3 ${v.rule_3} · rule 4 ${v.rule_4}`;
+}
+
+async function showContrib(w) {
+  const c = await api(withSrc(`/api/mspc/contrib/${w}?stat=q`));
+  plot("fig-contrib", c.figure);
+  showFeature(c.top[0].feature);
+}
+
+async function load() {
+  const [all, volcano] = await Promise.all([api(withSrc("/api/stats/ranking?top=100000")),
+                                            api(withSrc("/api/eda/volcano"))]);
+  const rank = { ...all, rows: all.rows.slice(0, 40) };
+  plot("fig-volcano", volcano);
+  document.getElementById("rank-note").textContent =
+    `${rank.n_tested} signals tested · ${rank.n_significant} with q < 0.05 (Benjamini-Hochberg)`;
+  const el = document.getElementById("ranking");
+  table(el, rank.rows, [
+    { key: "feature", label: "Signal", cls: "mono" },
+    { key: "auc", label: "AUC", cls: "num", fmt: (v) => fmt(v, 3) },
+    { key: "q_value", label: "q-value", cls: "num", fmt: (v) => Number(v).toExponential(1) },
+    { key: "mean_fail", label: "Mean (fail)", cls: "num", fmt: (v) => fmt(v, 3) },
+    { key: "mean_pass", label: "Mean (pass)", cls: "num", fmt: (v) => fmt(v, 3) },
+  ]);
+  el.querySelectorAll("tr[data-i]").forEach((tr) => {
+    tr.classList.add("click");
+    tr.onclick = () => showFeature(rank.rows[tr.dataset.i].feature).catch(showError);
+  });
+  document.getElementById("feature").innerHTML = all.rows.map((r, i) =>
+    `<option value="${r.feature}">#${i + 1} ${r.feature} (q ${Number(r.q_value).toExponential(1)})</option>`).join("");
+  await showFeature(rank.rows[0].feature);
+
+  api(withSrc("/api/eda/correlation?top=30")).then((f) => plot("fig-corr", f)).catch(showError);
+  api(withSrc("/api/eda/pca")).then((p) => { plot("fig-pca", p.figure); pcaNotes(p.notes); }).catch(showError);
+
+  const m = await api(withSrc("/api/mspc"));
+  plot("fig-mspc", m.figure);
+  const s = m.stats;
+  document.getElementById("mspc-note").textContent =
+    `Model: ${s.n_components} principal components (${pct(s.explained_variance, 0)} variance) on ` +
+    `${s.n_reference} passing training wafers, ${s.n_signals} signals, α = ${s.alpha}. ` +
+    `Test period: ${s.test_fails_alarmed}/${s.test_fails} fails and ` +
+    `${s.test_passes_alarmed}/${s.test_passes} passes raised a T² or Q alarm.`;
+  const al = document.getElementById("alarms");
+  table(al, m.top_alarms, [
+    { key: "wafer_id", label: "Wafer", cls: "mono" },
+    { key: "fail", label: "Outcome", fmt: (v) => v ? '<span class="bad">fail</span>' : "pass" },
+    { key: "t2", label: "T²", cls: "num", fmt: (v) => fmt(v, 1) },
+    { key: "q", label: "Q", cls: "num", fmt: (v) => fmt(v, 1) },
+  ]);
+  al.querySelectorAll("tr[data-i]").forEach((tr) => {
+    tr.classList.add("click");
+    tr.onclick = () => showContrib(m.top_alarms[tr.dataset.i].wafer_id).catch(showError);
+  });
+  if (m.top_alarms.length) await showContrib(m.top_alarms[0].wafer_id);
+}
+document.getElementById("feature").onchange = (e) => showFeature(e.target.value).catch(showError);
+
+document.getElementById("run-eda").onclick = (e) => runEda(e.target);
+loadSources().catch(showError);
+</script>
+{% endblock %}

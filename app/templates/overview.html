@@ -1,0 +1,380 @@
+{% extends "base.html" %}
+{% block title %}Ingest · Fab Data Pipeline{% endblock %}
+{% block content %}
+<h1>1 · Ingestion &amp; integration</h1>
+<p class="lead">One wafer data file (test timestamp, pass/fail label and 590 sensor signals per wafer)
+is validated and loaded for review. After reviewing it, <b>Finish ingestion</b> saves it into SQLite,
+keyed by <span class="mono">wafer_id</span> and <span class="mono">timestamp</span>, as the dataset every page uses.</p>
+<div class="card">
+  <div class="row">
+    <h2 style="margin: 0">Data file</h2>
+    <button id="ingest">Run ingestion</button>
+  </div>
+  <form id="ingest-form" class="files">
+    <label>Wafer data CSV <span class="note">(columns: wafer_id, timestamp, label, then one per signal; e.g. secom.csv)</span>
+      <input type="file" name="data" accept=".csv"></label>
+  </form>
+  <div id="mode" class="mode"></div>
+</div>
+
+<div id="review" hidden>
+<div class="card">
+  <div class="row">
+    <h2 style="margin: 0">Feature selection</h2>
+    <button id="sel-save" class="compact">Save selection</button>
+    <span class="note" id="sel-status"></span>
+  </div>
+  <div class="row">
+    <button class="secondary compact" id="sel-all">Select all</button>
+    <button class="secondary compact" id="sel-none">Clear</button>
+    <button class="secondary compact" id="sel-const">Untick constant</button>
+    <button class="secondary compact" id="sel-missing">Untick missing &gt;</button>
+    <input type="text" id="sel-missing-pct" value="50" size="3" aria-label="missing percent threshold"><span class="note">%</span>
+    <input type="text" id="sel-filter" placeholder="filter, e.g. f05" size="14" style="margin-left:auto">
+  </div>
+  <div class="scroll" id="sel-table"></div>
+  <p class="note">The saved selection is what model training uses (Models page and <span class="mono">run_pipeline.py</span>).
+    The cleaning rules still run inside each model on top of it, fitted on the training period only.</p>
+</div>
+
+<div class="card">
+  <h2>Data description</h2>
+  <div class="row">
+    <span class="note" id="desc-note"></span>
+    <input type="text" id="desc-filter" placeholder="filter, e.g. f05" size="14" style="margin-left:auto">
+  </div>
+  <div class="scroll" id="desc-table"></div>
+  <p class="note">Per signal, over all wafers in the file (pandas <span class="mono">describe()</span> plus missing % and
+    distinct values). Click a column heading to sort; click a signal name to add it to the plot below.</p>
+</div>
+
+<div class="card">
+  <h2>Inspect signals</h2>
+  <div class="row">
+    <label>Plot
+      <select id="ins-kind">
+        <option value="trend">Trend over time</option>
+        <option value="distribution">Distribution: pass vs fail</option>
+        <option value="scatter">Scatter: X vs Y</option>
+        <option value="matrix">Scatter matrix</option>
+        <option value="correlation">Correlation heatmap</option>
+      </select></label>
+    <label>Choose from
+      <select id="ins-pool">
+        <option value="selected">selected features</option>
+        <option value="all">all signals</option>
+      </select></label>
+    <input type="text" id="ins-var" list="ins-list" placeholder="signal, e.g. f059" size="14">
+    <datalist id="ins-list"></datalist>
+    <button class="secondary compact" id="ins-add">Add</button>
+    <button class="secondary compact" id="ins-clear">Clear</button>
+  </div>
+  <div class="row" id="ins-chips"></div>
+  <div class="row">
+    <label class="opt" id="opt-log"><input type="checkbox" id="ins-log"> log scale</label>
+    <label class="opt" id="opt-split"><input type="checkbox" id="ins-split" checked> mark train / test split</label>
+    <label class="opt" id="opt-smooth"><input type="checkbox" id="ins-smooth"> rolling median</label>
+    <button id="ins-plot" class="compact">Plot</button>
+    <span class="note" id="ins-hint"></span>
+  </div>
+  <div id="ins-fig"></div>
+</div>
+
+<div class="kpis" id="kpis"></div>
+<div class="card"><div id="fig-fail-rate"></div></div>
+</div>
+
+<div class="card finish" id="finish-card">
+  <div class="row" style="margin: 0">
+    <button id="finish">Finish ingestion</button>
+    <button id="discard" class="secondary">Discard</button>
+    <span class="note" id="finish-note"></span>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let staged = false;          // true while a file is loaded for review but not saved
+const withSrc = (path) => (staged ? path + (path.includes("?") ? "&" : "?") + "source=staged" : path);
+const $ = (id) => document.getElementById(id);
+
+async function load() {
+  const [st, h] = await Promise.all([api("/api/ingest/stage"), api("/api/health")]);
+  staged = st.staged;
+  const mode = $("mode");
+  if (staged) {
+    mode.className = "mode review";
+    mode.innerHTML = `<b>Reviewing ${Object.values(st.sources).join(", ")}</b>: not saved yet. ` +
+      `Loaded ${st.at} · data hash ${st.data_hash}. Review it below, then click <b>Finish ingestion</b> ` +
+      `at the bottom to save it${h.ingested ? ` (it will replace the saved data ${h.data_hash})` : ""}.`;
+  } else if (h.ingested) {
+    mode.className = "mode saved";
+    mode.textContent = "";        // filled from the summary below
+  } else {
+    mode.className = "mode";
+    mode.textContent = "No data yet. Choose a file and click Run ingestion to load it for review.";
+  }
+  $("finish").disabled = $("discard").disabled = !staged;
+  $("finish-note").textContent = staged
+    ? "Saves the reviewed file as the dataset used by every page (EDA, SPC, models)."
+    : "Nothing to save: run ingestion on a file first.";
+  $("review").hidden = !staged && !h.ingested;
+  if ($("review").hidden) return;
+
+  const s = await api(withSrc("/api/data/summary"));
+  if (!staged) {
+    mode.innerHTML = `<b>Saved data:</b> ${Object.values(s.ingest.sources).join(", ")} · ` +
+      `saved ${s.ingest.at} · data hash ${s.ingest.data_hash}. This is the dataset every page uses.`;
+  }
+  kpis($("kpis"), [
+    ["Wafers", int(s.n_wafers)],
+    ["Sensor signals", int(s.n_features)],
+    ["Failed wafers", int(s.n_fail), pct(s.fail_rate) + " fail rate"],
+    ["Missing values", pct(s.missing_frac)],
+    ["Date range", s.start.slice(0, 10), "→ " + s.end.slice(0, 10)],
+  ]);
+  plot("fig-fail-rate", s.figure);
+  await loadFeatures();
+}
+
+// ---------- feature description + selection ----------
+const num = (x) => {
+  if (x === null || x === undefined) return "–";
+  const a = Math.abs(x);
+  if (a !== 0 && (a >= 1e6 || a < 1e-3)) return x.toExponential(2);
+  return String(parseFloat(x.toPrecision(4)));
+};
+const pct1 = (x) => (x === null || x === undefined ? "–" : x.toFixed(1) + "%");
+const DESC_COLS = [
+  { key: "feature", label: "Signal", fmt: (v) => v },
+  { key: "count", label: "Count", fmt: (v) => int(v), num: true },
+  { key: "missing_pct", label: "Missing", fmt: pct1, num: true },
+  { key: "n_unique", label: "Distinct", fmt: (v) => int(v), num: true },
+  { key: "mean", label: "Mean", fmt: num, num: true },
+  { key: "std", label: "Std", fmt: num, num: true },
+  { key: "min", label: "Min", fmt: num, num: true },
+  { key: "q25", label: "25%", fmt: num, num: true },
+  { key: "q50", label: "50%", fmt: num, num: true },
+  { key: "q75", label: "75%", fmt: num, num: true },
+  { key: "max", label: "Max", fmt: num, num: true },
+];
+const SEL_COLS = [{ key: "_sel", label: "" }, ...DESC_COLS.filter((c) =>
+  ["feature", "missing_pct", "n_unique", "std"].includes(c.key))];
+
+let desc = [], selected = new Set(), savedKey = "";
+const sortState = { "desc-table": { key: "feature", dir: 1 }, "sel-table": { key: "feature", dir: 1 } };
+
+function sortedRows(id, filterId) {
+  const { key, dir } = sortState[id];
+  const q = $(filterId).value.trim().toLowerCase();
+  const sk = key === "_sel" ? (r) => (selected.has(r.feature) ? 0 : 1) : (r) => r[key];
+  return desc.filter((r) => r.feature.toLowerCase().includes(q)).sort((a, b) => {
+    const x = sk(a), y = sk(b);
+    if (x === y) return 0;
+    if (x === null || x === undefined) return 1;           // missing values last
+    if (y === null || y === undefined) return -1;
+    return (x < y ? -1 : 1) * dir;
+  });
+}
+
+function renderSortable(id, filterId, cols, cell) {
+  const { key, dir } = sortState[id];
+  const head = "<tr>" + cols.map((c) =>
+    `<th class="sort ${c.num ? "num" : ""}" data-key="${c.key}">${c.label}` +
+    `${c.key === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("") + "</tr>";
+  const body = sortedRows(id, filterId).map((r) => "<tr>" + cols.map((c) =>
+    `<td class="${c.num ? "num" : ""} ${c.key === "feature" ? "mono" : ""}">${cell(c, r)}</td>`).join("") +
+    "</tr>").join("");
+  $(id).innerHTML = `<table>${head}${body}</table>`;
+}
+
+const renderDesc = () => renderSortable("desc-table", "desc-filter", DESC_COLS, (c, r) =>
+  c.key === "feature" ? `<a href="#" class="add-var" data-f="${r.feature}">${r.feature}</a>` : c.fmt(r[c.key]));
+const renderSel = () => {
+  renderSortable("sel-table", "sel-filter", SEL_COLS, (c, r) => c.key === "_sel"
+    ? `<input type="checkbox" data-f="${r.feature}" ${selected.has(r.feature) ? "checked" : ""}>`
+    : c.fmt(r[c.key]));
+  updateSelStatus();
+  renderPool();
+};
+
+function selKey() { return [...selected].sort().join(","); }
+function updateSelStatus() {
+  const dirty = selKey() !== savedKey;
+  $("sel-status").innerHTML =
+    `<b>${int(selected.size)}</b> of ${int(desc.length)} signals selected · ` +
+    (dirty ? '<span class="bad">unsaved changes</span>' : "saved");
+  $("sel-save").disabled = !dirty || selected.size === 0;
+}
+
+async function loadFeatures() {
+  const [d, sel] = await Promise.all([api(withSrc("/api/data/describe")),
+                                      api(withSrc("/api/features/selection"))]);
+  desc = d;
+  selected = new Set(sel.selected);
+  savedKey = selKey();
+  const nConst = desc.filter((r) => r.n_unique <= 1).length;
+  $("desc-note").textContent =
+    `${int(desc.length)} signals · ${int(nConst)} constant · ` +
+    `${int(desc.filter((r) => r.missing_pct > 50).length)} missing in more than half the wafers`;
+  const known = new Set(desc.map((r) => r.feature));
+  insVars = insVars.filter((f) => known.has(f));
+  renderDesc();
+  renderSel();
+  renderChips();
+}
+
+for (const id of ["desc-table", "sel-table"]) {
+  $(id).addEventListener("click", (e) => {
+    const th = e.target.closest("th.sort");
+    if (!th) return;
+    const st = sortState[id];
+    st.dir = st.key === th.dataset.key ? -st.dir : 1;
+    st.key = th.dataset.key;
+    id === "desc-table" ? renderDesc() : renderSel();
+  });
+}
+$("desc-table").addEventListener("click", (e) => {
+  const a = e.target.closest("a.add-var");
+  if (!a) return;
+  e.preventDefault();
+  addVar(a.dataset.f);
+});
+$("desc-filter").oninput = renderDesc;
+$("sel-filter").oninput = renderSel;
+$("sel-table").addEventListener("change", (e) => {
+  const f = e.target.dataset.f;
+  if (!f) return;
+  e.target.checked ? selected.add(f) : selected.delete(f);
+  updateSelStatus();
+  renderPool();
+});
+const bulk = (fn) => () => { fn(); renderSel(); };
+$("sel-all").onclick = bulk(() => { selected = new Set(desc.map((r) => r.feature)); });
+$("sel-none").onclick = bulk(() => selected.clear());
+$("sel-const").onclick = bulk(() =>
+  desc.filter((r) => r.n_unique <= 1).forEach((r) => selected.delete(r.feature)));
+$("sel-missing").onclick = bulk(() => {
+  const t = parseFloat($("sel-missing-pct").value);
+  if (Number.isNaN(t)) return showError(new Error("missing % threshold must be a number"));
+  desc.filter((r) => r.missing_pct > t).forEach((r) => selected.delete(r.feature));
+});
+$("sel-save").onclick = async (e) => {
+  busy(e.target, true, "Saving…");
+  try {
+    const sel = await api(withSrc("/api/features/selection"), {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ features: [...selected] }),
+    });
+    selected = new Set(sel.selected);
+    savedKey = selKey();
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); updateSelStatus(); }
+};
+
+// ---------- inspect signals ----------
+const KINDS = {                   // [min, max] variables, which options apply
+  trend: { n: [1, 6], opts: ["log", "split", "smooth"], hint: "1–6 signals, one row each" },
+  distribution: { n: [1, 6], opts: ["log"], hint: "1–6 signals, one row each" },
+  scatter: { n: [2, 2], opts: ["log"], hint: "exactly 2 signals: first is X, second is Y" },
+  matrix: { n: [2, 6], opts: [], hint: "2–6 signals" },
+  correlation: { n: [2, 40], opts: [], hint: "2–40 signals" },
+};
+let insVars = [];
+
+function pool() {
+  return $("ins-pool").value === "all" ? desc.map((r) => r.feature)
+    : desc.map((r) => r.feature).filter((f) => selected.has(f));
+}
+function renderPool() {
+  $("ins-list").innerHTML = pool().map((f) => `<option value="${f}">`).join("");
+}
+function renderChips() {
+  $("ins-chips").innerHTML = insVars.length
+    ? insVars.map((f, i) => `<span class="chip">${i === 0 && $("ins-kind").value === "scatter" ? "X: " : ""}` +
+        `${i === 1 && $("ins-kind").value === "scatter" ? "Y: " : ""}${f}` +
+        `<button class="chip-x" data-f="${f}" aria-label="remove ${f}">×</button></span>`).join("")
+    : '<span class="note">No signals chosen yet: type one above, or click a signal in the description table.</span>';
+  const k = KINDS[$("ins-kind").value];
+  for (const o of ["log", "split", "smooth"]) $("opt-" + o).hidden = !k.opts.includes(o);
+  const ok = insVars.length >= k.n[0] && insVars.length <= k.n[1];
+  $("ins-plot").disabled = !ok;
+  $("ins-hint").textContent = `${k.hint} · ${insVars.length} chosen`;
+}
+function addVar(f) {
+  f = (f || "").trim();
+  if (!f) return;
+  if (!desc.some((r) => r.feature === f)) return showError(new Error(`unknown signal ${f}`));
+  if (!insVars.includes(f)) insVars.push(f);
+  $("ins-var").value = "";
+  renderChips();
+}
+$("ins-add").onclick = () => addVar($("ins-var").value);
+$("ins-var").addEventListener("keydown", (e) => { if (e.key === "Enter") addVar($("ins-var").value); });
+$("ins-clear").onclick = () => { insVars = []; renderChips(); };
+$("ins-chips").addEventListener("click", (e) => {
+  const f = e.target.dataset.f;
+  if (!f) return;
+  insVars = insVars.filter((x) => x !== f);
+  renderChips();
+});
+$("ins-kind").onchange = renderChips;
+$("ins-pool").onchange = renderPool;
+$("ins-plot").onclick = async (e) => {
+  const kind = $("ins-kind").value;
+  const p = new URLSearchParams({ kind, vars: insVars.join(",") });
+  if ($("ins-log").checked && KINDS[kind].opts.includes("log")) p.set("log", "1");
+  if (kind === "trend") {
+    if ($("ins-split").checked) p.set("split", "1");
+    if ($("ins-smooth").checked) p.set("smooth", "1");
+  }
+  busy(e.target, true, "Plotting…");
+  try {
+    const r = await api(withSrc("/api/inspect?" + p));
+    Plotly.purge("ins-fig");
+    plot("ins-fig", r.figure);
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); renderChips(); }
+};
+
+// ---------- ingest: load for review → finish / discard ----------
+const form = $("ingest-form");
+const fileInput = form.elements.data;
+const ingestBtn = $("ingest");
+const syncIngestBtn = () => { ingestBtn.disabled = !fileInput.files.length; };
+fileInput.onchange = syncIngestBtn;
+syncIngestBtn();
+ingestBtn.onclick = async (e) => {
+  busy(e.target, true, "Loading…");
+  try {
+    await api("/api/ingest", { method: "POST", body: new FormData(form) });
+    form.reset();
+    $("error").hidden = true;
+    await load(); loadStatus();
+  }
+  catch (err) { showError(err); }
+  finally { busy(e.target, false); syncIngestBtn(); }
+};
+$("finish").onclick = async (e) => {
+  busy(e.target, true, "Saving…");
+  try {
+    await post("/api/ingest/commit");
+    $("error").hidden = true;
+    await load(); loadStatus();
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); $("finish").disabled = $("discard").disabled = !staged; }
+};
+$("discard").onclick = async (e) => {
+  if (!confirm("Discard the file loaded for review? The saved data is not affected.")) return;
+  busy(e.target, true, "Discarding…");
+  try {
+    await api("/api/ingest/stage", { method: "DELETE" });
+    Plotly.purge("ins-fig");
+    await load(); loadStatus();
+  } catch (err) { showError(err); }
+  finally { busy(e.target, false); $("finish").disabled = $("discard").disabled = !staged; }
+};
+renderChips();
+load().catch(showError);
+</script>
+{% endblock %}

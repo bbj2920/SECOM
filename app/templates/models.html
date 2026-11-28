@@ -1,0 +1,306 @@
+{% extends "base.html" %}
+{% block title %}Models · Fab Data Pipeline{% endblock %}
+{% block content %}
+<h1>4 · Model training &amp; validation</h1>
+<p class="lead">Every model is one scikit-learn pipeline (cleaning → imputation → clipping → scaling → model),
+so cleaning rules are re-learned inside every training fold. The alarm threshold is tuned for balanced
+accuracy with an inner CV on the training period. Every run is registered with its data hash, parameters and metrics.</p>
+
+<div class="card">
+  <div class="row">
+    <select id="model"></select>
+    <label><input type="checkbox" id="cv-time"> time-series CV</label>
+    <label><input type="checkbox" id="cv-strat"> stratified 10-fold CV</label>
+  </div>
+  <div class="row">
+    <b style="font-size: 14px">Signal selection inside the model:</b>
+    <label class="opt"><input type="checkbox" id="sel-top"> keep only the top
+      <input type="number" id="sel-top-n" value="40" min="1" step="1" style="width: 70px"> ranked signals</label>
+    <label class="opt"><input type="checkbox" id="sel-corr"> skip a signal if |r| &gt;
+      <input type="number" id="sel-max-corr" value="0.95" min="0.05" max="0.99" step="0.05" style="width: 70px">
+      with a better-ranked one</label>
+  </div>
+  <p class="note" style="margin: 0 0 6px">Ranking = Mann-Whitney p-value for pass vs fail (as on the EDA page).
+    Both steps are learned on the training data of each fit (and each CV fold), after cleaning,
+    so the test period never influences which signals are used.</p>
+  <p class="note" id="signals-note" style="margin: 0 0 12px"></p>
+  <div class="row" style="margin: 0">
+    <button id="train">Train</button>
+    <button id="train-all" class="secondary">Train all models</button>
+    <span class="note" id="train-note"></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <h2 style="margin:0">Run registry</h2>
+    <button class="secondary compact" id="tick-latest">Tick latest of each model</button>
+    <button class="secondary compact" id="tick-clear">Clear ticks</button>
+    <span class="note" id="tick-note"></span>
+  </div>
+  <div class="scroll" id="runs"></div>
+  <p class="note">Tick <b>Compare</b> to put a run in the comparison below. To see a run's details, click its row in the Model comparison table.</p>
+</div>
+
+<div class="card">
+  <h2>Model comparison</h2>
+  <p class="note" id="compare-empty">No runs ticked: tick runs in the Run registry above to compare them.</p>
+  <div id="fig-compare"></div>
+  <div id="compare"></div>
+  <p class="note" style="margin-bottom: 4px">Click a row in this table to open that run's details below;
+    <b>Remove</b> takes a run out of the comparison (it stays in the registry).</p>
+  <details class="explain">
+    <summary>What the charts and columns mean</summary>
+    <h3>The two charts</h3>
+    <ul class="notes">
+      <li><b>Left: balanced error rate (BER) on the test period</b>, one bar per ticked run, value on top.
+        Lower is better; 50% is no better than chance.</li>
+      <li><b>Right: ROC-AUC (blue) and PR-AUC (orange) on the test period</b>, one pair of bars per run.
+        Higher is better.</li>
+      <li>Under each bar: model · training date-time · signal selection (if any). All runs are scored on the
+        same test period, the newest 30% of wafers by test time.</li>
+    </ul>
+    <h3>The columns of the table</h3>
+    <ul class="notes">
+      <li><b>BER (test)</b>: balanced error rate on the test period = 1 − (recall + specificity) / 2. The
+        average of the miss rate on fails and the false-alarm rate on passes, so the rare fails count as much as
+        the many passes. 0% is perfect, 50% is chance.</li>
+      <li><b>Recall (fail)</b>: share of failing test wafers the model flagged (fails caught). Higher is better.</li>
+      <li><b>Specificity</b>: share of passing test wafers the model left alone (1 − false-alarm rate).
+        Higher is better.</li>
+      <li><b>ROC-AUC</b>: how well the risk score ranks fails above passes, over all possible alarm thresholds.
+        1.0 = perfect ranking, 0.5 = random.</li>
+      <li><b>PR-AUC</b>: average precision, i.e. how many of the flagged wafers really fail, across thresholds.
+        Chance level equals the fail rate (about 5.5% in the test period), so it is the stricter view
+        for rare fails.</li>
+      <li><b>BER (10-fold CV)</b>: mean BER over 10 random, stratified folds of all wafers, the published UCI
+        protocol. It mixes months, so it ignores drift and is optimistic. "–" means it was not ticked when the
+        run was trained.</li>
+      <li><b>BER (time CV)</b>: mean BER over 5 expanding time windows (train on earlier wafers, test on the next
+        ones). It respects time order like the test period. "–" means it was not ticked.</li>
+    </ul>
+    <p class="note">Accuracy is not shown: predicting "pass" for every wafer is already about 93% accurate.
+      Recall, specificity and BER use the alarm threshold tuned on the training period; ROC-AUC and PR-AUC
+      do not depend on a threshold.</p>
+  </details>
+</div>
+
+<div class="card" id="detail" hidden>
+  <div class="row">
+    <h2 style="margin:0" id="detail-title"></h2>
+    <a id="report" target="_blank">Open HTML report ↗</a>
+  </div>
+  <div class="kpis" id="detail-kpis"></div>
+  <div class="grid">
+    <div class="card"><div id="fig-confusion"></div></div>
+    <div class="card"><div id="fig-importance"></div></div>
+    <div class="card wide"><div id="fig-risk"></div></div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let MODELS = [];
+let shownRun = null;          // run currently open in the detail card
+
+// Run ids start with the training time: "20261012-081139-xgboost-df3d" → "2026-10-12 08:11:39".
+function runTime(id) {
+  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(id);
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}:${m[6]}` : id;
+}
+
+function cvLabel(cv, scheme) {
+  if (!cv || !cv[scheme]) return "–";
+  return `${pct(cv[scheme].mean.ber)} ± ${pct(cv[scheme].std.ber)}`;
+}
+
+async function showRun(id) {
+  const r = await api(`/api/runs/${id}`);
+  shownRun = id;
+  const m = r.metrics;
+  document.getElementById("detail").hidden = false;
+  document.getElementById("detail-title").textContent = `${r.label} · ${r.run_id}`;
+  document.getElementById("report").href = `/api/runs/${id}/report`;
+  kpis(document.getElementById("detail-kpis"), [
+    ["BER (test)", pct(m.ber)],
+    ["Fails caught", `${m.tp} / ${m.tp + m.fn}`, pct(m.recall_fail) + " recall"],
+    ["False alarms", `${m.fp} / ${m.fp + m.tn}`, pct(1 - m.specificity) + " of passes"],
+    ["ROC-AUC", fmt(m.roc_auc)],
+    ["PR-AUC", fmt(m.pr_auc), `chance = ${pct(m.fail_rate)}`],
+    ["CV time-series BER", cvLabel(r.cv_metrics, "time")],
+    ["CV stratified BER", cvLabel(r.cv_metrics, "stratified")],
+  ]);
+  plot("fig-confusion", r.figures.confusion);
+  plot("fig-risk", r.figures.risk);
+  const imp = document.getElementById("fig-importance");
+  if (r.figures.importance) plot("fig-importance", r.figures.importance);
+  else { Plotly.purge(imp); imp.innerHTML = '<p class="note">No signal importance for this model.</p>'; }
+  document.getElementById("detail").scrollIntoView({ behavior: "smooth" });
+}
+
+// ---------- which runs to compare (ticked in the registry; remembered in this browser) ----------
+const TICK_KEY = "fab-pipeline:compare-runs";
+let RUNS = [];                 // registry rows, newest first
+let ticked = new Set();
+try { ticked = new Set(JSON.parse(localStorage.getItem(TICK_KEY) || "[]")); } catch (e) { /* storage off */ }
+function saveTicks() {
+  try { localStorage.setItem(TICK_KEY, JSON.stringify([...ticked])); } catch (e) { /* storage off */ }
+}
+function tickedInOrder() { return RUNS.map((r) => r.run_id).filter((id) => ticked.has(id)); }
+function updateTickNote() {
+  document.getElementById("tick-note").textContent = `${ticked.size} of ${RUNS.length} runs ticked for comparison`;
+}
+
+async function loadCompare() {
+  const ids = tickedInOrder();
+  const el = document.getElementById("compare");
+  Plotly.purge("fig-compare");
+  el.innerHTML = "";
+  document.getElementById("compare-empty").hidden = ids.length > 0;
+  if (!ids.length) return;
+  const c = await api("/api/runs/compare?runs=" + ids.map(encodeURIComponent).join(","));
+  if (!c.figure) return;
+  plot("fig-compare", c.figure);
+  table(el, c.rows, [
+    { key: "label", label: "Run (model · time · selection)" },
+    { key: "ber", label: "BER (test)", cls: "num", fmt: (v) => pct(v) },
+    { key: "recall_fail", label: "Recall (fail)", cls: "num", fmt: (v) => pct(v) },
+    { key: "specificity", label: "Specificity", cls: "num", fmt: (v) => pct(v) },
+    { key: "roc_auc", label: "ROC-AUC", cls: "num", fmt: (v) => fmt(v) },
+    { key: "pr_auc", label: "PR-AUC", cls: "num", fmt: (v) => fmt(v) },
+    { key: "cv_stratified_ber", label: "BER (10-fold CV)", cls: "num", fmt: (v) => (v == null ? "–" : pct(v)) },
+    { key: "cv_time_ber", label: "BER (time CV)", cls: "num", fmt: (v) => (v == null ? "–" : pct(v)) },
+    { key: "run_id", label: "", fmt: (v) =>
+        `<button class="secondary compact" data-drop="${v}" title="Remove from the comparison (the run is kept)">Remove</button>` },
+  ]);
+  el.querySelectorAll("tr[data-i]").forEach((tr) => {
+    tr.classList.add("click");
+    tr.onclick = () => showRun(c.rows[tr.dataset.i].run_id).catch(showError);
+  });
+  el.querySelectorAll("button[data-drop]").forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();                         // removing must not open the run
+      ticked.delete(b.dataset.drop);
+      setTicks([...ticked]);                       // unticks it in the registry and redraws
+    };
+  });
+}
+
+async function loadRuns() {
+  const runs = await api("/api/runs");
+  RUNS = runs;
+  const known = new Set(runs.map((r) => r.run_id));
+  ticked = new Set([...ticked].filter((id) => known.has(id)));      // forget deleted runs
+  saveTicks();
+  updateTickNote();
+  const el = document.getElementById("runs");
+  table(el, runs, [
+    { key: "run_id", label: "Compare", fmt: (v) =>
+        `<input type="checkbox" data-tick="${v}" ${ticked.has(v) ? "checked" : ""} aria-label="compare ${v}">` },
+    { key: "run_id", label: "Run", cls: "mono", fmt: (v) => `<span title="${v}">${runTime(v)}</span>` },
+    { key: "label", label: "Model" },
+    { key: "n_signals", label: "Signals", cls: "num", fmt: (v) => (v ? int(v) : "–") },
+    { key: "metrics", label: "BER (test)", cls: "num", fmt: (m) => pct(m.ber) },
+    { key: "cv_metrics", label: "BER (10-fold CV)", cls: "num", fmt: (cv) => cvLabel(cv, "stratified") },
+    { key: "cv_metrics", label: "BER (time CV)", cls: "num", fmt: (cv) => cvLabel(cv, "time") },
+    { key: "metrics", label: "ROC-AUC", cls: "num", fmt: (m) => fmt(m.roc_auc) },
+    { key: "selection", label: "Selection", fmt: (v) => `<span class="note">${selectionText(v)}</span>` },
+    { key: "run_id", label: "", fmt: (v) =>
+        `<button class="secondary compact danger" data-del="${v}" title="Delete this run">Delete</button>` },
+  ]);
+  if (!runs.length) el.innerHTML = '<p class="note">No runs yet.</p>';
+  // Registry rows do not open details; that is done from the Model comparison table only.
+  el.querySelectorAll("button[data-del]").forEach((b) => {
+    b.onclick = () => deleteRun(b.dataset.del, b).catch(showError);
+  });
+  el.querySelectorAll("input[data-tick]").forEach((cb) => {
+    cb.onchange = () => {
+      cb.checked ? ticked.add(cb.dataset.tick) : ticked.delete(cb.dataset.tick);
+      saveTicks();
+      updateTickNote();
+      loadCompare().catch(showError);
+    };
+  });
+}
+
+function setTicks(ids) {
+  ticked = new Set(ids);
+  saveTicks();
+  document.querySelectorAll("#runs input[data-tick]").forEach((cb) => { cb.checked = ticked.has(cb.dataset.tick); });
+  updateTickNote();
+  loadCompare().catch(showError);
+}
+document.getElementById("tick-latest").onclick = () => {
+  const seen = new Set();                        // RUNS is newest first → first of each model
+  setTicks(RUNS.filter((r) => !seen.has(r.model) && seen.add(r.model)).map((r) => r.run_id));
+};
+document.getElementById("tick-clear").onclick = () => setTicks([]);
+
+async function deleteRun(id, btn) {
+  if (!confirm(`Delete run ${id}?\nIts model file, figures and predictions are removed. This cannot be undone.`)) return;
+  busy(btn, true, "Deleting…");
+  try {
+    await api(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (shownRun === id) document.getElementById("detail").hidden = true;
+    await loadRuns(); await loadCompare();     // compare needs the registry order
+  } finally { if (btn.isConnected) busy(btn, false); }
+}
+
+function selectionSettings() {
+  const on = (id) => document.getElementById(id).checked;
+  const val = (id) => document.getElementById(id).value;
+  return { top_n: on("sel-top") ? parseInt(val("sel-top-n"), 10) : null,
+           max_corr: on("sel-corr") ? parseFloat(val("sel-max-corr")) : null };
+}
+function selectionText(s) {
+  if (!s || (s.top_n == null && s.max_corr == null)) return "–";
+  const parts = [];
+  if (s.top_n != null) parts.push(`top ${s.top_n}`);
+  if (s.max_corr != null) parts.push(`|r| ≤ ${s.max_corr}`);
+  return parts.join(", ") + (s.n_used != null ? ` → ${s.n_used} used` : "");
+}
+
+async function trainModels(keys, btn) {
+  const cv = [];
+  if (document.getElementById("cv-time").checked) cv.push("time");
+  if (document.getElementById("cv-strat").checked) cv.push("stratified");
+  const note = document.getElementById("train-note");
+  busy(btn, true, "Training…");
+  try {
+    let last;
+    for (const [i, k] of keys.entries()) {
+      note.textContent = `Training ${k} (${i + 1}/${keys.length})…`;
+      last = await post("/api/train", { model: k, cv, selection: selectionSettings() });
+    }
+    const used = last.selection && last.selection.n_used != null ? ` on ${last.selection.n_used} signals` : "";
+    note.textContent = `Done: ${last.label}${used}, BER ${pct(last.metrics.ber)}. ` +
+      "Tick it in the Run registry to compare; open its details from the comparison table.";
+    await loadRuns(); await loadCompare();     // compare needs the registry order
+  } catch (e) { showError(e); }
+  finally { busy(btn, false); }
+}
+
+(async () => {
+  MODELS = await api("/api/models");
+  document.getElementById("model").innerHTML =
+    MODELS.map((m) => `<option value="${m.key}">${m.label}</option>`).join("");
+  document.getElementById("model").value = "xgboost";
+  document.getElementById("train").onclick = (e) =>
+    trainModels([document.getElementById("model").value], e.target);
+  document.getElementById("train-all").onclick = (e) =>
+    trainModels(MODELS.map((m) => m.key), e.target);
+  const [sel, cl] = await Promise.all([api("/api/features/selection"), api("/api/cleaning/status")]);
+  const cleanTxt = cl.run
+    ? `Cleaning: settings of pre-clean #${cl.run.id} (${cl.run.at}), ${int(cl.run.summary.n_out)} signals kept.`
+    : '<span class="bad">Data not pre-cleaned yet: click Pre-clean on the <a href="/cleaning">Data cleaning</a> page before training.</span>';
+  document.getElementById("signals-note").innerHTML =
+    `Training uses <b>${int(sel.selected.length)} of ${int(sel.available.length)}</b> signals ` +
+    `(${sel.all ? "all" : "saved selection"}; change it on the <a href="/">Ingest</a> page). ${cleanTxt}`;
+  if (!cl.run) {
+    document.getElementById("train").disabled = true;
+    document.getElementById("train-all").disabled = true;
+  }
+  await loadRuns(); await loadCompare();     // compare needs the registry order
+})().catch(showError);
+</script>
+{% endblock %}
