@@ -1,0 +1,12 @@
+# Python >= 3.10
+numpy>=1.24
+pandas>=2.0          # pd.to_datetime(format="ISO8601")
+scipy>=1.10
+scikit-learn>=1.5    # TunedThresholdClassifierCV
+xgboost>=2.0
+plotly>=5.15
+flask>=2.2           # app.json.sort_keys
+joblib>=1.3
+
+# tests
+pytest>=7.0
